@@ -6,7 +6,7 @@ from telegram.error import TelegramError
 from telegram.ext import (Application, CommandHandler, ContextTypes,
                           MessageHandler, PreCheckoutQueryHandler, filters)
 
-BOT_TOKEN = "9270545890:AAHnGRmluj2wjc0DIGDEG1LqtWYxONnBrTo"
+BOT_TOKEN = "8836368100:AAGKZ4C6OituzFxyPoNFAz9-nhIKh2xhRP4"
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
