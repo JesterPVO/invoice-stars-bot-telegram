@@ -1,3 +1,4 @@
+import asyncio
 import html
 import json
 import logging
@@ -33,6 +34,7 @@ ADMIN_IDS = {
     if uid.strip().isdigit()
 }
 PAYMENTS = Path(__file__).with_name("payments.json")
+PAYMENTS_LOCK = asyncio.Lock()
 
 
 def load_payments() -> list[dict]:
@@ -41,17 +43,27 @@ def load_payments() -> list[dict]:
     try:
         data = json.loads(PAYMENTS.read_text(encoding="utf-8"))
         return data if isinstance(data, list) else []
-    except json.JSONDecodeError:
-        logging.warning("Invalid JSON in %s; returning empty list", PAYMENTS)
+    except (json.JSONDecodeError, OSError):
+        logging.warning("Failed to read %s; returning empty list", PAYMENTS)
         return []
 
 
-def save_payment(record: dict) -> None:
-    payments = load_payments()
-    payments.append(record)
-    tmp = PAYMENTS.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payments, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(PAYMENTS)
+async def save_payment_if_new(record: dict) -> bool:
+    charge_id = record.get("telegram_payment_charge_id")
+    async with PAYMENTS_LOCK:
+        payments = load_payments()
+        if charge_id and any(
+            p.get("telegram_payment_charge_id") == charge_id for p in payments
+        ):
+            return False
+        payments.append(record)
+        tmp = PAYMENTS.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(payments, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tmp.replace(PAYMENTS)
+        return True
 
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -59,18 +71,28 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     if not message or not user:
         return
-    if ADMIN_IDS and user.id not in ADMIN_IDS:
+    if not ADMIN_IDS:
+        await message.reply_text("⚠️ ADMIN_IDS is not configured.")
+        return
+    if user.id not in ADMIN_IDS:
         await message.reply_text("⛔ This command is restricted to admins.")
         return
 
     buyers: dict[int, dict] = {}
     for pay in load_payments():
+        uid = pay.get("user_id")
+        if uid is None:
+            continue
+        try:
+            stars = int(pay.get("stars", 0))
+        except (TypeError, ValueError):
+            stars = 0
         buyer = buyers.setdefault(
-            pay["user_id"],
+            uid,
             {"name": pay.get("name", "Unknown"), "stars": 0, "count": 0},
         )
-        buyer["name"] = pay.get("name", buyer["name"])
-        buyer["stars"] += int(pay.get("stars", 0))
+        buyer["name"] = pay.get("name") or buyer["name"]
+        buyer["stars"] += stars
         buyer["count"] += 1
 
     total = sum(b["stars"] for b in buyers.values())
@@ -99,7 +121,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "⚡ <b>STARS PAY BOT</b> ⚡\n"
         "🌟✨🌟✨🌟✨🌟✨🌟\n\n"
         f"👋 Hey <b>{name}</b>, welcome aboard!\n\n"
-        "<blockquote>💎 Instant invoice links\n"
+        "<blockquote>💎 Shareable Stars links (https://t.me/$...)\n"
         "🚀 Ready in one message\n"
         "🔒 Paid with official Telegram Stars</blockquote>\n"
         "👇 <b>Send any amount</b>, for example <code>150</code>\n\n"
@@ -139,8 +161,11 @@ async def send_stars_invoice(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     raw = message.text.strip()
-    if not raw.isdigit():
-        await message.reply_text("Send a whole number of Stars, e.g. <code>150</code>.", parse_mode="HTML")
+    if not (raw.isascii() and raw.isdigit()):
+        await message.reply_text(
+            "Send a whole number of Stars, e.g. <code>150</code>.",
+            parse_mode="HTML",
+        )
         return
 
     stars = int(raw)
@@ -149,15 +174,16 @@ async def send_stars_invoice(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     payload = f"stars:{user.id}:{int(time.time())}"
-    await context.bot.send_invoice(
-        chat_id=message.chat_id,
+    invoice_link = await context.bot.create_invoice_link(
         title=f"{stars} Telegram Stars",
         description=f"Support payment of {stars} Stars",
         payload=payload,
-        provider_token="",  # Must be empty for Telegram Stars
         currency="XTR",
+        provider_token="",
         prices=[LabeledPrice(label=f"{stars} Stars", amount=stars)],
     )
+    logging.info("Created Stars invoice link for user %s: %s", user.id, invoice_link)
+    await message.reply_text(invoice_link, disable_web_page_preview=True)
 
 
 async def precheckout_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -175,7 +201,7 @@ async def successful_payment_callback(update: Update, context: ContextTypes.DEFA
 
     payment = message.successful_payment
     display_name = user.full_name or user.username or str(user.id)
-    save_payment({
+    saved = await save_payment_if_new({
         "user_id": user.id,
         "name": display_name,
         "stars": payment.total_amount,
@@ -183,6 +209,8 @@ async def successful_payment_callback(update: Update, context: ContextTypes.DEFA
         "telegram_payment_charge_id": payment.telegram_payment_charge_id,
         "timestamp": int(time.time()),
     })
+    if not saved:
+        return
     await message.reply_text(f"✅ Thank you! Received {payment.total_amount} ⭐.")
 
 
